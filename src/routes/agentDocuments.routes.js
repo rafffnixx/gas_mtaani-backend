@@ -5,9 +5,8 @@ const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
 const { pool } = require('../config/database');
-const { authenticate } = require('../middleware/auth.middleware'); // Removed isAgent so unapproved users can upload
+const { authenticate } = require('../middleware/auth.middleware');
 
-// 👈 FIX: Mount directly into the Render project source folder to avoid root permission errors
 const uploadDir = '/opt/render/project/src/uploads/agent-documents';
 
 if (!fs.existsSync(uploadDir)) {
@@ -42,9 +41,10 @@ function publicUrlFor(req, filename) {
   return `${proto}://${host}/uploads/agent-documents/${filename}`;
 }
 
-// Required doc types — matches mobile DOC_TYPES (required: true)
+// 👈 FIXED: These must match the mobile app's DOC_TYPES exactly
 const REQUIRED_DOC_TYPES = [
-  'national_id',
+  'national_id_front',
+  'national_id_back',
   'business_permit',
   'kra_pin',
   'shop_photo',
@@ -82,7 +82,6 @@ router.post('/upload-docs', authenticate, upload.single('file'), async (req, res
 
     const publicUrl = publicUrlFor(req, req.file.filename);
 
-    // Re-upload resets approval — a new file must be re-reviewed.
     const result = await pool.query(
       `INSERT INTO agent_documents (agent_id, document_type, url, is_approved)
        VALUES ($1, $2, $3, false)
@@ -108,7 +107,6 @@ router.post('/upload-docs', authenticate, upload.single('file'), async (req, res
 
 // =====================================================
 // POST /api/agents/profile-photo
-// Upload a shop profile picture
 // =====================================================
 router.post('/profile-photo', authenticate, upload.single('file'), async (req, res) => {
   try {
@@ -148,7 +146,6 @@ router.post('/submit-application', authenticate, async (req, res) => {
       });
     }
 
-    // Require a location so admin has something to review
     const loc = await pool.query(`SELECT location FROM agents WHERE id = $1`, [agentId]);
     if (!loc.rows[0]?.location) {
       return res.status(400).json({
@@ -195,7 +192,6 @@ router.get('/:agentId/documents', authenticate, async (req, res) => {
 
 // =====================================================
 // PUT /api/agents/:agentId/documents/:docId/approve   (Admin only)
-// Body: { is_approved: boolean, rejection_reason?: string }
 // =====================================================
 router.put('/:agentId/documents/:docId/approve', authenticate, async (req, res) => {
   try {
@@ -223,7 +219,7 @@ router.put('/:agentId/documents/:docId/approve', authenticate, async (req, res) 
       return res.status(404).json({ error: 'Document not found' });
     }
 
-    // Auto-approve agent if every required doc is approved
+    // 👈 Auto-approve agent if every required doc is approved
     const allDocs = await pool.query(
       `SELECT document_type, is_approved FROM agent_documents WHERE agent_id = $1`,
       [agentId]

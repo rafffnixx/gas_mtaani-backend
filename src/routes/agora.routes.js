@@ -20,6 +20,12 @@ router.get('/app-id', (req, res) => {
 // =====================================================
 // ORDER CALLS (Customer <-> Agent)
 // =====================================================
+
+// ─────────────────────────────────────────────────────
+// STEP 1: Caller asks for a token.
+// Creates the call_logs row. Returns everything the caller
+// needs to join Agora + the call_log_id to pass to /ring.
+// ─────────────────────────────────────────────────────
 router.post('/order-call/token', authenticate, async (req, res) => {
   try {
     const userId = req.user.id;
@@ -36,8 +42,8 @@ router.post('/order-call/token', authenticate, async (req, res) => {
     if (orderRes.rows.length === 0) return res.status(404).json({ error: 'Order not found' });
     const order = orderRes.rows[0];
 
-    if (!['accepted', 'out_for_delivery', 'delivered'].includes(order.status)) {
-      return res.status(403).json({ error: 'You can only call after the agent accepts the order.' });
+    if (!['assigned', 'accepted', 'out_for_delivery', 'delivered'].includes(order.status)) {
+      return res.status(403).json({ error: 'You can only call while the order is active.' });
     }
 
     const isCustomer = order.customer_id === userId;
@@ -45,15 +51,18 @@ router.post('/order-call/token', authenticate, async (req, res) => {
     if (!isCustomer && !isAgent) return res.status(403).json({ error: 'You are not a party to this order' });
 
     const calleeId = isCustomer ? order.agent_id : order.customer_id;
+    if (!calleeId) {
+      return res.status(409).json({ error: 'No partner has been assigned to this order yet.' });
+    }
 
-    // Auto-cleanup stuck calls older than 1 minute
+    // Sweep stale calls so the busy check doesn't false-positive.
     await pool.query(
-      `UPDATE call_logs SET status = 'ended', ended_at = NOW() 
+      `UPDATE call_logs SET status = 'ended', ended_at = NOW()
        WHERE status IN ('initiated', 'answered') AND created_at < NOW() - INTERVAL '1 minute'`
     );
 
     const busyRes = await pool.query(
-      `SELECT id FROM call_logs 
+      `SELECT id FROM call_logs
        WHERE (caller_id = $1 OR callee_id = $1 OR caller_id = $2 OR callee_id = $2)
          AND status IN ('initiated', 'answered') AND created_at > NOW() - INTERVAL '45 seconds'`,
       [userId, calleeId]
@@ -75,7 +84,8 @@ router.post('/order-call/token', authenticate, async (req, res) => {
     const token = generateToken(channelName, uid, 3600);
 
     const logRes = await pool.query(
-      `INSERT INTO call_logs (caller_id, callee_id, order_id, status) VALUES ($1, $2, $3, 'initiated') RETURNING id`,
+      `INSERT INTO call_logs (caller_id, callee_id, order_id, status)
+       VALUES ($1, $2, $3, 'initiated') RETURNING id`,
       [userId, calleeId, order_id]
     );
 
@@ -89,7 +99,7 @@ router.post('/order-call/token', authenticate, async (req, res) => {
       order_number: order.order_number,
       status_text: statusText,
       is_callee_online: isCalleeOnline,
-      call_log_id: logRes.rows[0].id 
+      call_log_id: logRes.rows[0].id,
     });
   } catch (error) {
     console.error('Order call token error:', error);
@@ -97,6 +107,10 @@ router.post('/order-call/token', authenticate, async (req, res) => {
   }
 });
 
+// ─────────────────────────────────────────────────────
+// STEP 2: Caller tells backend "I'm calling — ring the callee".
+// Sends the push (CallKeep full-screen ring) to the other party.
+// ─────────────────────────────────────────────────────
 router.post('/order-call/:orderId/ring', authenticate, async (req, res) => {
   try {
     const userId = req.user.id;
@@ -119,20 +133,20 @@ router.post('/order-call/:orderId/ring', authenticate, async (req, res) => {
     const isAgent = order.agent_id === userId;
     if (!isCustomer && !isAgent) return res.status(403).json({ error: 'You are not a party to this order' });
 
-    if (!['accepted', 'out_for_delivery', 'delivered'].includes(order.status)) {
-      return res.status(403).json({ error: 'You can only call after the agent accepts the order.' });
+    if (!['assigned', 'accepted', 'out_for_delivery', 'delivered'].includes(order.status)) {
+      return res.status(403).json({ error: 'You can only call while the order is active.' });
     }
 
     const calleeId = isCustomer ? order.agent_id : order.customer_id;
     if (!calleeId) return res.status(400).json({ error: 'Order has no counterparty yet' });
 
     await pool.query(
-      `UPDATE call_logs SET status = 'ended', ended_at = NOW() 
+      `UPDATE call_logs SET status = 'ended', ended_at = NOW()
        WHERE status IN ('initiated', 'answered') AND created_at < NOW() - INTERVAL '1 minute'`
     );
 
     const busyRes = await pool.query(
-      `SELECT id FROM call_logs 
+      `SELECT id FROM call_logs
        WHERE (caller_id = $1 OR callee_id = $1 OR caller_id = $2 OR callee_id = $2)
          AND status IN ('initiated', 'answered') AND created_at > NOW() - INTERVAL '45 seconds'`,
       [userId, calleeId]
@@ -140,7 +154,8 @@ router.post('/order-call/:orderId/ring', authenticate, async (req, res) => {
     if (busyRes.rows.length > 0) return res.status(409).json({ error: 'User is currently on another call.' });
 
     const logRes = await pool.query(
-      `INSERT INTO call_logs (caller_id, callee_id, order_id, status) VALUES ($1, $2, $3, 'initiated') RETURNING id`,
+      `INSERT INTO call_logs (caller_id, callee_id, order_id, status)
+       VALUES ($1, $2, $3, 'initiated') RETURNING id`,
       [userId, calleeId, orderId]
     );
     const callLogId = logRes.rows[0].id;
@@ -149,13 +164,15 @@ router.post('/order-call/:orderId/ring', authenticate, async (req, res) => {
 
     const result = await sendPushToUser(calleeId, {
       title: 'Incoming Call',
-      body: `${callerName} is calling you`,
+      body: `${callerName} is calling about order #${order.order_number}`,
       data: {
-        type: 'incoming_call',             
+        type: 'incoming_call',
+        callType: 'order',              // ← routes callee to the ORDER path, not admin/support
         orderId: orderId,
-        callLogId: callLogId,               
-        channelName: `order:${orderId}`,   
-        callerName: callerName,            
+        order_id: orderId,
+        callLogId: callLogId,
+        channelName: `order:${orderId}`,
+        callerName: callerName,
       },
     });
 
@@ -170,6 +187,57 @@ router.post('/order-call/:orderId/ring', authenticate, async (req, res) => {
   }
 });
 
+// ─────────────────────────────────────────────────────
+// STEP 3 (CallKeep path): Callee answered from native UI.
+// We only know callLogId → look up order_id → mint a token.
+// ─────────────────────────────────────────────────────
+router.post('/calls/:logId/resume', authenticate, async (req, res) => {
+  try {
+    const { logId } = req.params;
+    const userId = req.user.id;
+
+    const logRes = await pool.query(
+      `SELECT id, order_id, caller_id, callee_id, status
+       FROM call_logs WHERE id = $1`,
+      [logId]
+    );
+    if (logRes.rows.length === 0) return res.status(404).json({ error: 'Call not found' });
+
+    const log = logRes.rows[0];
+    if (log.callee_id !== userId && log.caller_id !== userId) {
+      return res.status(403).json({ error: 'Not a party to this call' });
+    }
+    if (log.status !== 'initiated') {
+      return res.status(409).json({ error: `Call is already ${log.status}` });
+    }
+
+    // Mark answered
+    await pool.query(
+      `UPDATE call_logs SET status = 'answered', answered_at = NOW() WHERE id = $1`,
+      [logId]
+    );
+
+    const channelName = orderChannelName(log.order_id);
+    const uid = Math.floor(Math.random() * 1000000) + 1000;
+    const token = generateToken(channelName, uid, 3600);
+
+    res.json({
+      app_id: APP_ID,
+      token,
+      channel_name: channelName,
+      uid,
+      call_log_id: log.id,
+      order_id: log.order_id,
+    });
+  } catch (error) {
+    console.error('Resume call error:', error);
+    res.status(500).json({ error: 'Failed to resume call' });
+  }
+});
+
+// ─────────────────────────────────────────────────────
+// STEP 4: Either party hangs up.
+// ─────────────────────────────────────────────────────
 router.post('/call/:logId/end', authenticate, async (req, res) => {
   try {
     const { logId } = req.params;
@@ -215,7 +283,6 @@ router.post('/support-call/token', authenticate, async (req, res) => {
       [channelName, callId]
     );
 
-    // 🔔 RING ALL ADMINS INSTANTLY VIA SOCKET.IO
     if (global.io) {
       global.io.to('admins').emit('incoming_call', {
         callId,
@@ -283,11 +350,9 @@ router.post('/support-calls/:callId/answer', authenticate, async (req, res) => {
       [adminId, callId]
     );
 
-    // Fetch Admin Name for the broadcast
     const adminRes = await pool.query(`SELECT full_name FROM users WHERE id = $1`, [adminId]);
     const adminName = adminRes.rows[0]?.full_name || 'Another Admin';
 
-    // 🛑 STOP RINGING ON OTHER DEVICES
     if (global.io) {
       global.io.to('admins').emit('call_answered_by_other', {
         callId,
@@ -338,12 +403,11 @@ router.post('/admin-call/ring', authenticate, async (req, res) => {
       return res.status(403).json({ error: 'Admin only' });
     }
 
-    const { target_user_id } = req.body; 
+    const { target_user_id } = req.body;
     const adminId = req.user.id;
 
     if (!target_user_id) return res.status(400).json({ error: 'target_user_id is required' });
 
-    // 🛑 FIX: Set caller_id = adminId to satisfy the DB constraint
     const insertRes = await pool.query(
       `INSERT INTO support_calls (caller_id, admin_id, caller_type, target_user_id, status, channel_name)
        VALUES ($1, $2, 'admin', $3, 'ringing', 'pending')
@@ -364,8 +428,9 @@ router.post('/admin-call/ring', authenticate, async (req, res) => {
       body: 'Gas Mtaani Support is calling you.',
       data: {
         type: 'incoming_call',
-        orderId: callId,           
-        callLogId: callId,         
+        callType: 'admin',           // ← admin support calls route to admin path
+        orderId: callId,
+        callLogId: callId,
         channelName: channelName,
         callerName: 'Gas Mtaani Support',
       },
@@ -391,7 +456,7 @@ router.get('/history', authenticate, async (req, res) => {
   try {
     const userId = req.user.id;
     const result = await pool.query(
-      `SELECT c.*, 
+      `SELECT c.*,
               o.order_number,
               u1.full_name AS caller_name,
               u2.full_name AS callee_name

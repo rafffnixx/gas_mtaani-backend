@@ -164,6 +164,109 @@ router.get('/customers', isAdmin, async (req, res) => {
     }
 });
 
+// ============================================
+// GET /api/admin/users — List ALL users (unified)
+// ============================================
+router.get('/users', isAdmin, async (req, res) => {
+  try {
+    const {
+      search,
+      user_type,
+      is_active,
+      is_verified,
+      page = 1,
+      limit = 50,
+    } = req.query;
+
+    const conditions = [];
+    const params = [];
+    let paramIdx = 1;
+
+    if (search) {
+      conditions.push(
+        `(u.full_name ILIKE $${paramIdx} OR u.phone_number ILIKE $${paramIdx} OR u.email ILIKE $${paramIdx})`
+      );
+      params.push(`%${search}%`);
+      paramIdx++;
+    }
+
+    if (user_type && user_type !== 'all') {
+      conditions.push(`u.user_type = $${paramIdx}`);
+      params.push(user_type);
+      paramIdx++;
+    }
+
+    if (is_active === 'true' || is_active === 'false') {
+      conditions.push(`u.is_active = $${paramIdx}`);
+      params.push(is_active === 'true');
+      paramIdx++;
+    }
+
+    if (is_verified === 'true' || is_verified === 'false') {
+      conditions.push(`u.email_verified = $${paramIdx}`);
+      params.push(is_verified === 'true');
+      paramIdx++;
+    }
+
+    const whereClause = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+
+    const countRes = await pool.query(
+      `SELECT COUNT(*) FROM users u ${whereClause}`,
+      params
+    );
+    const total = parseInt(countRes.rows[0].count) || 0;
+
+    const offset = (parseInt(page) - 1) * parseInt(limit);
+    const { rows } = await pool.query(
+      `SELECT 
+         u.id, u.full_name, u.phone_number, u.email, u.user_type,
+         u.is_verified, u.email_verified, u.is_active,
+         u.wallet_balance, u.created_at, u.last_login,
+         u.county, u.sub_county,
+         a.business_name, a.partner_code, a.is_online AS agent_is_online,
+         a.is_approved AS agent_is_approved, a.profile_photo_url AS agent_photo,
+         a.total_deliveries, a.total_earnings, a.current_order_count,
+         a.max_order_capacity
+       FROM users u
+       LEFT JOIN agents a ON a.id = u.id
+       ${whereClause}
+       ORDER BY u.created_at DESC
+       LIMIT $${paramIdx} OFFSET $${paramIdx + 1}`,
+      [...params, parseInt(limit), offset]
+    );
+
+    res.json({
+      users: rows,
+      total,
+      page: parseInt(page),
+      limit: parseInt(limit),
+      pages: Math.ceil(total / parseInt(limit)),
+    });
+  } catch (err) {
+    console.error('GET /admin/users error:', err);
+    res.status(500).json({ error: 'Failed to fetch users' });
+  }
+});
+
+// ============================================
+// PATCH /api/admin/users/:id/status — Toggle active/inactive
+// ============================================
+router.patch('/users/:id/status', isAdmin, async (req, res) => {
+  try {
+    const { is_active } = req.body;
+    const { rows } = await pool.query(
+      `UPDATE users SET is_active = $1, updated_at = NOW() 
+       WHERE id = $2 RETURNING id, full_name, is_active`,
+      [!!is_active, req.params.id]
+    );
+    if (rows.length === 0) return res.status(404).json({ error: 'User not found' });
+    res.json({ success: true, user: rows[0] });
+  } catch (err) {
+    console.error('PATCH /admin/users/:id/status error:', err);
+    res.status(500).json({ error: 'Failed to update status' });
+  }
+});
+
 router.get('/customers/:id', isAdmin, async (req, res) => {
     try {
         const { id } = req.params;

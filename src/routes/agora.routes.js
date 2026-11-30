@@ -20,11 +20,6 @@ router.get('/app-id', (req, res) => {
 // =====================================================
 // ORDER CALLS (Customer <-> Agent)
 // =====================================================
-
-// ─────────────────────────────────────────────────────
-// STEP 1: Request a token for an order call.
-// Works for BOTH caller and callee — reuses existing call_log.
-// ─────────────────────────────────────────────────────
 router.post('/order-call/token', authenticate, async (req, res) => {
   try {
     const userId = req.user.id;
@@ -56,13 +51,13 @@ router.post('/order-call/token', authenticate, async (req, res) => {
       return res.status(409).json({ error: 'No partner has been assigned to this order yet.' });
     }
 
-    // Sweep stale calls so we don't false-positive on old ringing calls
+    // Sweep stale calls
     await pool.query(
       `UPDATE call_logs SET status = 'ended', ended_at = NOW()
        WHERE status IN ('initiated', 'answered') AND created_at < NOW() - INTERVAL '1 minute'`
     );
 
-    // ─── Reuse existing call_log if either party already started the call ───
+    // Reuse existing call_log
     const existingCallRes = await pool.query(
       `SELECT id FROM call_logs
        WHERE order_id = $1
@@ -88,7 +83,6 @@ router.post('/order-call/token', authenticate, async (req, res) => {
       callLogId = logRes.rows[0].id;
     }
 
-    // Check callee online status
     let isCalleeOnline = false;
     let statusText = 'Calling...';
     const calleeRes = await pool.query(
@@ -123,10 +117,6 @@ router.post('/order-call/token', authenticate, async (req, res) => {
   }
 });
 
-// ─────────────────────────────────────────────────────
-// STEP 2: Ring the callee via push notification.
-// Reuses the existing call_log (does NOT create a new one).
-// ─────────────────────────────────────────────────────
 router.post('/order-call/:orderId/ring', authenticate, async (req, res) => {
   try {
     const userId = req.user.id;
@@ -164,7 +154,7 @@ router.post('/order-call/:orderId/ring', authenticate, async (req, res) => {
        WHERE status IN ('initiated', 'answered') AND created_at < NOW() - INTERVAL '1 minute'`
     );
 
-    // Reuse existing call_log between this caller and callee
+    // Reuse existing call_log
     const existingCall = await pool.query(
       `SELECT id FROM call_logs
        WHERE order_id = $1
@@ -216,9 +206,6 @@ router.post('/order-call/:orderId/ring', authenticate, async (req, res) => {
   }
 });
 
-// ─────────────────────────────────────────────────────
-// STEP 3 (CallKeep path): Callee answered from native UI.
-// ─────────────────────────────────────────────────────
 router.post('/calls/:logId/resume', authenticate, async (req, res) => {
   try {
     const { logId } = req.params;
@@ -264,9 +251,6 @@ router.post('/calls/:logId/resume', authenticate, async (req, res) => {
   }
 });
 
-// ─────────────────────────────────────────────────────
-// STEP 4: Either party hangs up.
-// ─────────────────────────────────────────────────────
 router.post('/call/:logId/end', authenticate, async (req, res) => {
   try {
     const { logId } = req.params;
@@ -341,8 +325,7 @@ router.get('/support-calls/pending', authenticate, async (req, res) => {
 
     const result = await pool.query(
       `SELECT sc.id, sc.caller_id, sc.caller_type, sc.channel_name,
-              sc.created_at,
-              u.full_name AS caller_name, u.phone_number AS caller_phone
+              sc.created_at, u.full_name AS caller_name, u.phone_number AS caller_phone
        FROM support_calls sc
        LEFT JOIN users u ON u.id = sc.caller_id
        WHERE sc.status = 'ringing'
@@ -436,6 +419,23 @@ router.post('/admin-call/ring', authenticate, async (req, res) => {
     const adminId = req.user.id;
 
     if (!target_user_id) return res.status(400).json({ error: 'target_user_id is required' });
+
+    // 👈 NEW: Check if the user has a valid push token BEFORE ringing
+    const userRes = await pool.query(
+      `SELECT expo_push_token, full_name FROM users WHERE id = $1`,
+      [target_user_id]
+    );
+    const targetUser = userRes.rows[0];
+
+    if (!targetUser) {
+      return res.status(404).json({ error: 'User not found' });
+    }
+
+    if (!targetUser.expo_push_token) {
+      return res.status(400).json({ 
+        error: `${targetUser.full_name} is not registered on a physical device (missing push token). They cannot receive calls.` 
+      });
+    }
 
     const insertRes = await pool.query(
       `INSERT INTO support_calls (caller_id, admin_id, caller_type, target_user_id, status, channel_name)

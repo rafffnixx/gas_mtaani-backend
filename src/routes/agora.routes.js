@@ -51,13 +51,11 @@ router.post('/order-call/token', authenticate, async (req, res) => {
       return res.status(409).json({ error: 'No partner has been assigned to this order yet.' });
     }
 
-    // Sweep stale calls
     await pool.query(
       `UPDATE call_logs SET status = 'ended', ended_at = NOW()
        WHERE status IN ('initiated', 'answered') AND created_at < NOW() - INTERVAL '1 minute'`
     );
 
-    // Reuse existing call_log
     const existingCallRes = await pool.query(
       `SELECT id FROM call_logs
        WHERE order_id = $1
@@ -148,13 +146,11 @@ router.post('/order-call/:orderId/ring', authenticate, async (req, res) => {
     const calleeId = isCustomer ? order.agent_id : order.customer_id;
     if (!calleeId) return res.status(400).json({ error: 'Order has no counterparty yet' });
 
-    // Sweep stale calls
     await pool.query(
       `UPDATE call_logs SET status = 'ended', ended_at = NOW()
        WHERE status IN ('initiated', 'answered') AND created_at < NOW() - INTERVAL '1 minute'`
     );
 
-    // Reuse existing call_log
     const existingCall = await pool.query(
       `SELECT id FROM call_logs
        WHERE order_id = $1
@@ -452,6 +448,10 @@ router.post('/admin-call/ring', authenticate, async (req, res) => {
       [channelName, callId]
     );
 
+    // 👈 GENERATE TOKEN FOR THE ADMIN (so they can join the same channel)
+    const adminUid = Math.floor(Math.random() * 1000000) + 1000;
+    const adminToken = generateToken(channelName, adminUid, 3600);
+
     const result = await sendPushToUser(target_user_id, {
       title: 'Incoming Support Call',
       body: 'Gas Mtaani Support is calling you.',
@@ -470,6 +470,11 @@ router.post('/admin-call/ring', authenticate, async (req, res) => {
       message: 'Ringing user...',
       push_sent: result?.data?.[0]?.status === 'ok',
       call_id: callId,
+      // 👈 RETURN TOKEN DATA FOR ADMIN TO JOIN
+      app_id: APP_ID,
+      channel_name: channelName,
+      token: adminToken,
+      uid: adminUid,
     });
   } catch (error) {
     console.error('Admin ring error:', error);

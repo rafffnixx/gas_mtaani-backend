@@ -341,7 +341,7 @@ router.post('/support-calls/:callId/answer', authenticate, async (req, res) => {
     const adminId = req.user.id;
 
     const callRes = await pool.query(
-      `SELECT id, channel_name, status FROM support_calls WHERE id = $1`,
+      `SELECT id, channel_name, status, target_user_id FROM support_calls WHERE id = $1`,
       [callId]
     );
 
@@ -349,6 +349,9 @@ router.post('/support-calls/:callId/answer', authenticate, async (req, res) => {
 
     const call = callRes.rows[0];
     if (call.status !== 'ringing') return res.status(400).json({ error: `Call is already ${call.status}` });
+
+    // 👈 LOG: The user accepted the call
+    console.log(`✅ USER ACCEPTED CALL ${callId} (Admin: ${adminId}, User: ${call.target_user_id})`);
 
     const uid = Math.floor(Math.random() * 1000000) + 1000;
     const token = generateToken(call.channel_name, uid, 3600);
@@ -382,19 +385,34 @@ router.post('/support-calls/:callId/answer', authenticate, async (req, res) => {
   }
 });
 
-// 👈 NEW: Get status of a specific support call
-router.get('/support-calls/:callId/status', authenticate, async (req, res) => {
+// 👈 NEW: Check if the user is in the channel
+router.get('/support-calls/:callId/channel-status', authenticate, async (req, res) => {
   try {
+    if (req.user.user_type !== 'admin') return res.status(403).json({ error: 'Admin only' });
+
     const { callId } = req.params;
+
     const result = await pool.query(
-      `SELECT status FROM support_calls WHERE id = $1`,
+      `SELECT status, target_user_id FROM support_calls WHERE id = $1`,
       [callId]
     );
+
     if (result.rows.length === 0) return res.status(404).json({ error: 'Call not found' });
-    res.json({ status: result.rows[0].status });
+
+    const { status, target_user_id } = result.rows[0];
+    
+    console.log(`📊 CALL STATUS ${callId}: ${status} (Target: ${target_user_id})`);
+
+    res.json({
+      success: true,
+      call_id: callId,
+      status,
+      target_user_id,
+      user_joined: status === 'answered',
+    });
   } catch (err) {
-    console.error('Get call status error:', err);
-    res.status(500).json({ error: 'Failed to get call status' });
+    console.error('Channel status error:', err);
+    res.status(500).json({ error: 'Failed to check channel status' });
   }
 });
 
@@ -422,6 +440,9 @@ router.post('/support-calls/:callId/end', authenticate, async (req, res) => {
 // ADMIN PROACTIVE CALL (Admin -> Customer/Agent)
 // =====================================================
 router.post('/admin-call/ring', authenticate, async (req, res) => {
+  // 👈 LOG: Request reached the endpoint
+  console.log('🚨 ADMIN CALL RING ENDPOINT HIT:', req.body);
+
   try {
     if (req.user.user_type !== 'admin') {
       return res.status(403).json({ error: 'Admin only' });

@@ -382,6 +382,22 @@ router.post('/support-calls/:callId/answer', authenticate, async (req, res) => {
   }
 });
 
+// 👈 NEW: Get status of a specific support call
+router.get('/support-calls/:callId/status', authenticate, async (req, res) => {
+  try {
+    const { callId } = req.params;
+    const result = await pool.query(
+      `SELECT status FROM support_calls WHERE id = $1`,
+      [callId]
+    );
+    if (result.rows.length === 0) return res.status(404).json({ error: 'Call not found' });
+    res.json({ status: result.rows[0].status });
+  } catch (err) {
+    console.error('Get call status error:', err);
+    res.status(500).json({ error: 'Failed to get call status' });
+  }
+});
+
 router.post('/support-calls/:callId/end', authenticate, async (req, res) => {
   try {
     const { callId } = req.params;
@@ -416,7 +432,6 @@ router.post('/admin-call/ring', authenticate, async (req, res) => {
 
     if (!target_user_id) return res.status(400).json({ error: 'target_user_id is required' });
 
-    // 👈 NEW: Check if the user has a valid push token BEFORE ringing
     const userRes = await pool.query(
       `SELECT expo_push_token, full_name FROM users WHERE id = $1`,
       [target_user_id]
@@ -448,7 +463,6 @@ router.post('/admin-call/ring', authenticate, async (req, res) => {
       [channelName, callId]
     );
 
-    // 👈 GENERATE TOKEN FOR THE ADMIN (so they can join the same channel)
     const adminUid = Math.floor(Math.random() * 1000000) + 1000;
     const adminToken = generateToken(channelName, adminUid, 3600);
 
@@ -470,7 +484,6 @@ router.post('/admin-call/ring', authenticate, async (req, res) => {
       message: 'Ringing user...',
       push_sent: result?.data?.[0]?.status === 'ok',
       call_id: callId,
-      // 👈 RETURN TOKEN DATA FOR ADMIN TO JOIN
       app_id: APP_ID,
       channel_name: channelName,
       token: adminToken,

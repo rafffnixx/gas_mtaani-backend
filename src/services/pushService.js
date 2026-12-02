@@ -28,6 +28,47 @@ async function sendPushToUser(userId, { title, body, data = {} }) {
       ...(isCall && { 
         categoryId: 'incoming_call',
         ttl: 60,
+        // Android-specific call notification configuration
+        // This creates a persistent, high-priority call notification
+        android: {
+          priority: 'max',
+          channelId: 'incoming-call',
+          sound: 'default',
+          // Make notification sticky (can't be dismissed by user during call)
+          sticky: true,
+          autoCancel: false,
+          // Vibration pattern for calls: ring-ring pattern
+          vibrationPattern: [0, 500, 500, 500, 500, 500, 500, 500, 500],
+          // Make it a heads-up notification (shows on screen)
+          importance: 'max',
+          // LED light pattern for calls
+          lightSettings: {
+            color: '#FF0000',
+            patternOnDurationMillis: 1000,
+            patternOffDurationMillis: 1000,
+          },
+          // Action buttons for call notifications (must match mobile app identifiers)
+          // Mobile app expects: 'ACCEPT_CALL' and 'DECLINE_CALL'
+          actions: [
+            {
+              title: 'Accept',
+              action: 'ACCEPT_CALL',
+              icon: 'ic_stat_answer',
+              foreground: true,
+            },
+            {
+              title: 'Decline',
+              action: 'DECLINE_CALL',
+              icon: 'ic_stat_decline',
+              foreground: false,
+            }
+          ],
+        },
+        // Simple iOS fallback (though you're on Android)
+        ios: {
+          sound: 'default',
+          _displayInForeground: true,
+        }
       }),
     };
 

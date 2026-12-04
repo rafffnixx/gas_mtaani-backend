@@ -5,7 +5,14 @@ const EXPO_PUSH_URL = 'https://exp.host/--/api/v2/push/send';
 const EXPO_RECEIPT_URL = 'https://exp.host/--/api/v2/push/getReceipts';
 
 async function sendPushToUser(userId, { title, body, data = {} }) {
-  if (!userId || !title || !body) return null;
+  console.log(`[pushService] Called for user ${userId}, type=${data.type}`);
+
+  if (!userId || !title || !body) {
+    console.warn(
+      `[pushService] Missing required fields: userId=${userId}, title=${!!title}, body=${!!body}`
+    );
+    return null;
+  }
 
   try {
     const { rows } = await pool.query(
@@ -13,7 +20,13 @@ async function sendPushToUser(userId, { title, body, data = {} }) {
       [userId]
     );
     const token = rows[0]?.expo_push_token;
-    if (!token) return null;
+
+    if (!token) {
+      console.warn(`[pushService] No token for user ${userId}`);
+      return null;
+    }
+
+    console.log(`[pushService] Token found: ${token.substring(0, 45)}...`);
 
     const isCall = data.type === 'incoming_call';
 
@@ -25,30 +38,22 @@ async function sendPushToUser(userId, { title, body, data = {} }) {
       data,
       priority: isCall ? 'max' : 'high',
       channelId: isCall ? 'incoming-call' : 'default',
-      ...(isCall && { 
+      ...(isCall && {
         categoryId: 'incoming_call',
         ttl: 60,
-        // Android-specific call notification configuration
-        // This creates a persistent, high-priority call notification
         android: {
           priority: 'max',
           channelId: 'incoming-call',
           sound: 'default',
-          // Make notification sticky (can't be dismissed by user during call)
           sticky: true,
           autoCancel: false,
-          // Vibration pattern for calls: ring-ring pattern
           vibrationPattern: [0, 500, 500, 500, 500, 500, 500, 500, 500],
-          // Make it a heads-up notification (shows on screen)
           importance: 'max',
-          // LED light pattern for calls
           lightSettings: {
             color: '#FF0000',
             patternOnDurationMillis: 1000,
             patternOffDurationMillis: 1000,
           },
-          // Action buttons for call notifications (must match mobile app identifiers)
-          // Mobile app expects: 'ACCEPT_CALL' and 'DECLINE_CALL'
           actions: [
             {
               title: 'Accept',
@@ -61,16 +66,17 @@ async function sendPushToUser(userId, { title, body, data = {} }) {
               action: 'DECLINE_CALL',
               icon: 'ic_stat_decline',
               foreground: false,
-            }
+            },
           ],
         },
-        // Simple iOS fallback (though you're on Android)
         ios: {
           sound: 'default',
           _displayInForeground: true,
-        }
+        },
       }),
     };
+
+    console.log(`[pushService] Sending to Expo: ${JSON.stringify(message)}`);
 
     const res = await fetch(EXPO_PUSH_URL, {
       method: 'POST',
@@ -78,11 +84,21 @@ async function sendPushToUser(userId, { title, body, data = {} }) {
       body: JSON.stringify([message]),
     });
 
-    const result = await res.json().catch(() => null);
+    console.log(`[pushService] Expo response status: ${res.status}`);
+
+    const result = await res.json().catch((e) => {
+      console.error(`[pushService] Failed to parse Expo response:`, e.message);
+      return null;
+    });
+
+    console.log(`[pushService] Expo response: ${JSON.stringify(result)}`);
+
     const ticket = result?.data?.[0];
 
     if (ticket?.id) {
       console.log(`📬 Push ticket received: ${ticket.id} for user ${userId}`);
+    } else {
+      console.warn(`[pushService] No ticket ID returned for user ${userId}`);
     }
 
     if (ticket?.status === 'error') {

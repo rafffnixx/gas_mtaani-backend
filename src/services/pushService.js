@@ -30,49 +30,21 @@ async function sendPushToUser(userId, { title, body, data = {} }) {
 
     const isCall = data.type === 'incoming_call';
 
+    // 👈 FIXED: Expo-compliant payload
+    // - priority MUST be 'default' | 'normal' | 'high' (not 'max')
+    // - No custom 'android' / 'ios' objects at the root
+    // - channelId routes to the high-priority Android channel
     const message = {
       to: token,
       sound: 'default',
       title,
       body,
       data,
-      priority: isCall ? 'max' : 'high',
+      priority: isCall ? 'high' : 'default', // 👈 'high' instead of 'max'
       channelId: isCall ? 'incoming-call' : 'default',
       ...(isCall && {
         categoryId: 'incoming_call',
         ttl: 60,
-        android: {
-          priority: 'max',
-          channelId: 'incoming-call',
-          sound: 'default',
-          sticky: true,
-          autoCancel: false,
-          vibrationPattern: [0, 500, 500, 500, 500, 500, 500, 500, 500],
-          importance: 'max',
-          lightSettings: {
-            color: '#FF0000',
-            patternOnDurationMillis: 1000,
-            patternOffDurationMillis: 1000,
-          },
-          actions: [
-            {
-              title: 'Accept',
-              action: 'ACCEPT_CALL',
-              icon: 'ic_stat_answer',
-              foreground: true,
-            },
-            {
-              title: 'Decline',
-              action: 'DECLINE_CALL',
-              icon: 'ic_stat_decline',
-              foreground: false,
-            },
-          ],
-        },
-        ios: {
-          sound: 'default',
-          _displayInForeground: true,
-        },
       }),
     };
 
@@ -81,7 +53,7 @@ async function sendPushToUser(userId, { title, body, data = {} }) {
     const res = await fetch(EXPO_PUSH_URL, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify([message]),
+      body: JSON.stringify([message]), // 👈 Array is correct here
     });
 
     console.log(`[pushService] Expo response status: ${res.status}`);

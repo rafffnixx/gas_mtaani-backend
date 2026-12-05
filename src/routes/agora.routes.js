@@ -9,7 +9,13 @@ const {
   supportChannelName,
   APP_ID,
 } = require('../services/agoraService');
-const { sendPushToUser, checkPushReceipt } = require('../services/pushService');
+const {
+  sendCallPush,
+  isUserBusy,
+  checkPushReceipt,
+} = require('../services/pushService');
+
+const ACTIVE_ORDER_STATUSES = ['assigned', 'accepted', 'out_for_delivery', 'delivered'];
 
 // GET APP ID
 router.get('/app-id', (req, res) => {
@@ -36,7 +42,7 @@ router.post('/order-call/token', authenticate, async (req, res) => {
     if (orderRes.rows.length === 0) return res.status(404).json({ error: 'Order not found' });
     const order = orderRes.rows[0];
 
-    if (!['assigned', 'accepted', 'out_for_delivery', 'delivered'].includes(order.status)) {
+    if (!ACTIVE_ORDER_STATUSES.includes(order.status)) {
       return res.status(403).json({ error: 'You can only call while the order is active.' });
     }
 
@@ -139,7 +145,7 @@ router.post('/order-call/:orderId/ring', authenticate, async (req, res) => {
       return res.status(403).json({ error: 'You are not a party to this order' });
     }
 
-    if (!['assigned', 'accepted', 'out_for_delivery', 'delivered'].includes(order.status)) {
+    if (!ACTIVE_ORDER_STATUSES.includes(order.status)) {
       return res.status(403).json({ error: 'You can only call while the order is active.' });
     }
 
@@ -174,27 +180,23 @@ router.post('/order-call/:orderId/ring', authenticate, async (req, res) => {
       callLogId = logRes.rows[0].id;
     }
 
-    const callerName = isCustomer ? order.customer_name : order.agent_name;
+    const callerName = (isCustomer ? order.customer_name : order.agent_name) || 'Gas Mtaani';
 
-    const result = await sendPushToUser(calleeId, {
-      title: 'Incoming Call',
-      body: `${callerName} is calling about order #${order.order_number}`,
-      data: {
-        type: 'incoming_call',
-        callType: 'order',
-        orderId: orderId,
-        order_id: orderId,
-        callLogId: callLogId,
-        channelName: orderChannelName(orderId),
-        callerName: callerName,
-      },
+    const result = await sendCallPush(calleeId, {
+      callType: 'order',
+      callId: callLogId,
+      channelName: orderChannelName(orderId),
+      orderId,
+      callerName,
     });
+
+    const ticket = result?.data?.[0];
 
     res.json({
       success: true,
       call_log_id: callLogId,
-      push_sent: result?.data?.[0]?.status === 'ok',
-      reason: result?.data?.[0]?.message || null,
+      push_sent: ticket?.status === 'ok',
+      reason: ticket?.message || null,
     });
   } catch (error) {
     console.error('Ring order error:', error);
@@ -250,10 +252,12 @@ router.post('/calls/:logId/resume', authenticate, async (req, res) => {
 router.post('/call/:logId/end', authenticate, async (req, res) => {
   try {
     const { logId } = req.params;
-    const { duration_seconds } = req.body;
+    const { duration_seconds } = req.body || {};
 
     await pool.query(
-      `UPDATE call_logs SET status = 'ended', duration_seconds = $1, ended_at = NOW() WHERE id = $2`,
+      `UPDATE call_logs
+       SET status = 'ended', duration_seconds = $1, ended_at = NOW()
+       WHERE id = $2 AND status IN ('initiated', 'answered')`,
       [duration_seconds || 0, logId]
     );
     res.json({ success: true });
@@ -348,7 +352,9 @@ router.post('/support-calls/:callId/answer', authenticate, async (req, res) => {
     if (callRes.rows.length === 0) return res.status(404).json({ error: 'Support call not found' });
 
     const call = callRes.rows[0];
-    if (call.status !== 'ringing') return res.status(400).json({ error: `Call is already ${call.status}` });
+    if (call.status !== 'ringing') {
+      return res.status(400).json({ error: `Call is already ${call.status}` });
+    }
 
     console.log(`✅ USER ACCEPTED CALL ${callId} (Admin: ${adminId}, User: ${call.target_user_id})`);
 
@@ -366,7 +372,7 @@ router.post('/support-calls/:callId/answer', authenticate, async (req, res) => {
     if (global.io) {
       global.io.to('admins').emit('call_answered_by_other', {
         callId,
-        adminName: adminName,
+        adminName,
       });
     }
 
@@ -384,6 +390,8 @@ router.post('/support-calls/:callId/answer', authenticate, async (req, res) => {
   }
 });
 
+// Legacy: kept for older admin builds. The new call center uses
+// GET /api/admin/support-calls/:callId/status instead.
 router.get('/support-calls/:callId/channel-status', authenticate, async (req, res) => {
   try {
     if (req.user.user_type !== 'admin') return res.status(403).json({ error: 'Admin only' });
@@ -398,8 +406,6 @@ router.get('/support-calls/:callId/channel-status', authenticate, async (req, re
     if (result.rows.length === 0) return res.status(404).json({ error: 'Call not found' });
 
     const { status, target_user_id } = result.rows[0];
-    
-    console.log(`📊 CALL STATUS ${callId}: ${status} (Target: ${target_user_id})`);
 
     res.json({
       success: true,
@@ -414,12 +420,16 @@ router.get('/support-calls/:callId/channel-status', authenticate, async (req, re
   }
 });
 
+// Used by the mobile app's decline/hang-up path for support calls.
 router.post('/support-calls/:callId/end', authenticate, async (req, res) => {
   try {
     const { callId } = req.params;
 
     await pool.query(
-      `UPDATE support_calls SET status = 'ended', ended_at = NOW() WHERE id = $1 AND status IN ('ringing', 'answered')`,
+      `UPDATE support_calls
+       SET status = CASE WHEN status = 'ringing' THEN 'missed' ELSE 'ended' END,
+           ended_at = NOW()
+       WHERE id = $1 AND status IN ('ringing', 'answered')`,
       [callId]
     );
 
@@ -442,35 +452,46 @@ router.post('/admin-call/ring', authenticate, async (req, res) => {
 
   try {
     if (req.user.user_type !== 'admin') {
-      return res.status(403).json({ error: 'Admin only' });
+      return res.status(403).json({ success: false, error: 'Admin only' });
     }
 
-    const { target_user_id } = req.body;
+    const targetUserId = req.body?.target_user_id;
     const adminId = req.user.id;
 
-    if (!target_user_id) return res.status(400).json({ error: 'target_user_id is required' });
+    if (!targetUserId) {
+      return res.status(400).json({ success: false, error: 'target_user_id is required' });
+    }
 
     const userRes = await pool.query(
       `SELECT expo_push_token, full_name FROM users WHERE id = $1`,
-      [target_user_id]
+      [targetUserId]
     );
     const targetUser = userRes.rows[0];
 
     if (!targetUser) {
-      return res.status(404).json({ error: 'User not found' });
+      return res.status(404).json({ success: false, error: 'User not found' });
     }
 
     if (!targetUser.expo_push_token) {
-      return res.status(400).json({ 
-        error: `${targetUser.full_name} is not registered on a physical device (missing push token). They cannot receive calls.` 
+      return res.status(400).json({
+        success: false,
+        error: `${targetUser.full_name} is not registered on a physical device (missing push token). They cannot receive calls.`,
+      });
+    }
+
+    if (await isUserBusy(targetUserId)) {
+      return res.status(409).json({
+        success: false,
+        error: `${targetUser.full_name} is already on another call.`,
       });
     }
 
     const insertRes = await pool.query(
-      `INSERT INTO support_calls (caller_id, admin_id, caller_type, target_user_id, status, channel_name)
-       VALUES ($1, $2, 'admin', $3, 'ringing', 'pending')
+      `INSERT INTO support_calls
+         (caller_id, admin_id, caller_type, target_user_id, status, channel_name, push_status)
+       VALUES ($1, $1, 'admin', $2, 'ringing', 'pending', 'pending')
        RETURNING id`,
-      [adminId, adminId, target_user_id]
+      [adminId, targetUserId]
     );
 
     const callId = insertRes.rows[0].id;
@@ -484,32 +505,40 @@ router.post('/admin-call/ring', authenticate, async (req, res) => {
     const adminUid = Math.floor(Math.random() * 1000000) + 1000;
     const adminToken = generateToken(channelName, adminUid, 3600);
 
-    const result = await sendPushToUser(target_user_id, {
-      title: 'Incoming Support Call',
-      body: 'Gas Mtaani Support is calling you.',
-      data: {
-        type: 'incoming_call',
-        callType: 'admin',
-        orderId: callId,
-        callLogId: callId,
-        channelName: channelName,
-        callerName: 'Gas Mtaani Support',
-      },
+    const pushResult = await sendCallPush(targetUserId, {
+      callType: 'support',
+      callId,
+      channelName,
+      callerName: 'Gas Mtaani Support',
     });
 
-    // 👈 Save the ticket ID
-    const ticketId = result?.data?.[0]?.id;
-    if (ticketId) {
+    const ticket = pushResult?.data?.[0];
+    const ticketId = ticket?.id || null;
+
+    if (!ticketId) {
+      // Expo did not accept the push. End the row so the user is not stuck as busy.
       await pool.query(
-        `UPDATE support_calls SET expo_ticket_id = $1 WHERE id = $2`,
-        [ticketId, callId]
+        `UPDATE support_calls
+         SET status = 'missed', push_status = 'failed', ended_at = NOW()
+         WHERE id = $1`,
+        [callId]
       );
+      return res.status(502).json({
+        success: false,
+        error: `Could not reach ${targetUser.full_name}. Make sure the app is installed and notifications are enabled.`,
+      });
     }
+
+    await pool.query(
+      `UPDATE support_calls
+       SET expo_ticket_id = $1, push_status = 'delivered'
+       WHERE id = $2`,
+      [ticketId, callId]
+    );
 
     res.json({
       success: true,
       message: 'Ringing user...',
-      push_sent: result?.data?.[0]?.status === 'ok',
       call_id: callId,
       app_id: APP_ID,
       channel_name: channelName,
@@ -518,11 +547,12 @@ router.post('/admin-call/ring', authenticate, async (req, res) => {
     });
   } catch (error) {
     console.error('Admin ring error:', error);
-    res.status(500).json({ error: 'Failed to ring user' });
+    res.status(500).json({ success: false, error: 'Failed to ring user' });
   }
 });
 
-// 👈 NEW: Check push receipt status
+// Legacy: kept for older admin builds. The new call center reads
+// GET /api/admin/support-calls/:callId/status.
 router.get('/support-calls/:callId/push-status', authenticate, async (req, res) => {
   try {
     if (req.user.user_type !== 'admin') return res.status(403).json({ error: 'Admin only' });
@@ -547,20 +577,15 @@ router.get('/support-calls/:callId/push-status', authenticate, async (req, res) 
 
     const receipt = await checkPushReceipt(expo_ticket_id);
 
-    let pushStatus = 'unknown';
+    let pushStatus = 'pending';
     let errorMessage = null;
 
-    if (receipt) {
-      if (receipt.status === 'ok') {
-        pushStatus = 'delivered';
-        console.log(`✅ Push delivered to user ${target_user_id}`);
-      } else if (receipt.status === 'error') {
-        pushStatus = 'failed';
-        errorMessage = receipt.details?.error || 'Unknown error';
-        console.error(`❌ Push failed for user ${target_user_id}: ${errorMessage}`);
-      }
-    } else {
-      pushStatus = 'pending';
+    if (receipt?.status === 'ok') {
+      pushStatus = 'delivered';
+    } else if (receipt?.status === 'error') {
+      pushStatus = 'failed';
+      errorMessage = receipt.details?.error || 'Unknown error';
+      console.error(`Push failed for user ${target_user_id}: ${errorMessage}`);
     }
 
     res.json({

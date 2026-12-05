@@ -390,8 +390,52 @@ router.post('/support-calls/:callId/answer', authenticate, async (req, res) => {
   }
 });
 
-// Legacy: kept for older admin builds. The new call center uses
-// GET /api/admin/support-calls/:callId/status instead.
+// Customer or agent accepts an admin support call.
+// The admin-only /answer route above is for admins answering inbound calls.
+router.post('/support-calls/:callId/accept', authenticate, async (req, res) => {
+  try {
+    const { callId } = req.params;
+    const userId = req.user.id;
+
+    const { rows } = await pool.query(
+      `SELECT id, channel_name, status, target_user_id
+       FROM support_calls WHERE id = $1`,
+      [callId]
+    );
+    if (rows.length === 0) return res.status(404).json({ error: 'Call not found' });
+
+    const call = rows[0];
+    if (call.target_user_id !== userId) {
+      return res.status(403).json({ error: 'This call is not for you' });
+    }
+    if (!['ringing', 'answered'].includes(call.status)) {
+      return res.status(409).json({ error: `Call is already ${call.status}` });
+    }
+
+    if (call.status === 'ringing') {
+      await pool.query(
+        `UPDATE support_calls SET status = 'answered', answered_at = NOW() WHERE id = $1`,
+        [callId]
+      );
+    }
+
+    const uid = Math.floor(Math.random() * 1000000) + 1000;
+    const token = generateToken(call.channel_name, uid, 3600);
+
+    res.json({
+      success: true,
+      token,
+      app_id: APP_ID,
+      channel_name: call.channel_name,
+      uid,
+      expires_in: 3600,
+    });
+  } catch (error) {
+    console.error('Accept support call error:', error);
+    res.status(500).json({ error: 'Failed to accept call' });
+  }
+});
+
 router.get('/support-calls/:callId/channel-status', authenticate, async (req, res) => {
   try {
     if (req.user.user_type !== 'admin') return res.status(403).json({ error: 'Admin only' });
@@ -441,6 +485,48 @@ router.post('/support-calls/:callId/end', authenticate, async (req, res) => {
   } catch (error) {
     console.error('End support call error:', error);
     res.status(500).json({ error: 'Failed to end call' });
+  }
+});
+
+// Calls ringing for this user in the last 60 seconds.
+// The app polls this while it's open, since foreground pushes are unreliable.
+router.get('/incoming-call', authenticate, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { rows } = await pool.query(
+      `SELECT sc.id, 'support'::text AS call_type, NULL::uuid AS order_id,
+              sc.channel_name, 'Gas Mtaani Support'::text AS caller_name
+       FROM support_calls sc
+       WHERE sc.target_user_id = $1
+         AND sc.status = 'ringing'
+         AND sc.created_at > now() - interval '60 seconds'
+       UNION ALL
+       SELECT cl.id, 'order'::text, cl.order_id,
+              'order:' || cl.order_id::text, COALESCE(u.full_name, 'Gas Mtaani')
+       FROM call_logs cl
+       LEFT JOIN users u ON u.id = cl.caller_id
+       WHERE cl.callee_id = $1
+         AND cl.status = 'initiated'
+         AND cl.created_at > now() - interval '60 seconds'
+       LIMIT 1`,
+      [userId]
+    );
+
+    if (rows.length === 0) return res.json({ call: null });
+
+    const c = rows[0];
+    res.json({
+      call: {
+        callId: c.id,
+        callType: c.call_type,
+        orderId: c.order_id || '',
+        channelName: c.channel_name,
+        callerName: c.caller_name,
+      },
+    });
+  } catch (error) {
+    console.error('Incoming call check error:', error);
+    res.status(500).json({ error: 'Failed to check incoming calls' });
   }
 });
 
@@ -516,7 +602,6 @@ router.post('/admin-call/ring', authenticate, async (req, res) => {
     const ticketId = ticket?.id || null;
 
     if (!ticketId) {
-      // Expo did not accept the push. End the row so the user is not stuck as busy.
       await pool.query(
         `UPDATE support_calls
          SET status = 'missed', push_status = 'failed', ended_at = NOW()
@@ -551,8 +636,6 @@ router.post('/admin-call/ring', authenticate, async (req, res) => {
   }
 });
 
-// Legacy: kept for older admin builds. The new call center reads
-// GET /api/admin/support-calls/:callId/status.
 router.get('/support-calls/:callId/push-status', authenticate, async (req, res) => {
   try {
     if (req.user.user_type !== 'admin') return res.status(403).json({ error: 'Admin only' });

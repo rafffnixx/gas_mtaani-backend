@@ -8,7 +8,7 @@ const walletService = require('../services/walletService');
 const { generateToken, APP_ID } = require('../services/agoraService');
 const {
   processFirstOrderCommission,
-  processFirstAgentCommission,   // ← NEW
+  processFirstAgentCommission,
 } = require('../services/marketerCommission');
 
 // Apply JWT + admin role check to every route in this file
@@ -480,6 +480,8 @@ router.get('/customers/:id/tickets', isAdmin, async (req, res) => {
 
 // ============================================
 // ✅ AGENTS
+// Specific paths (list, pending, flagged, live-map, bulk-approve) are
+// declared BEFORE /agents/:id so they are not captured as an id.
 // ============================================
 router.get('/agents/list', isAdmin, async (req, res) => {
     try {
@@ -561,6 +563,76 @@ router.get('/agents/pending', isAdmin, async (req, res) => {
     } catch (error) {
         console.error('Pending agents error:', error);
         res.status(500).json({ error: 'Failed to fetch pending agents' });
+    }
+});
+
+router.get('/agents/flagged', async (req, res) => {
+    try {
+        const r = await pool.query(
+            `SELECT a.id, a.business_name, a.mpesa_number, a.id_number,
+                    a.wallet_balance, a.status, a.flagged, a.flag_reason,
+                    a.flagged_at, a.debt_at_flagging,
+                    a.breached_at, a.grace_period_ends_at,
+                    GREATEST(
+                      0,
+                      CEIL(EXTRACT(EPOCH FROM (a.grace_period_ends_at - NOW())) / 86400)
+                    ) AS days_remaining,
+                    u.full_name AS owner_name,
+                    u.phone_number AS owner_phone
+             FROM agents a
+             LEFT JOIN users u ON u.id = a.id
+             WHERE a.flagged = TRUE
+                OR a.status IN ('GRACE_PERIOD', 'FLAGGED_DEBTOR', 'BLACKLISTED')
+             ORDER BY a.flagged_at DESC NULLS LAST, a.breached_at DESC NULLS LAST`
+        );
+        res.json({ agents: r.rows });
+    } catch (err) {
+        console.error('listFlagged error:', err);
+        res.status(500).json({ error: 'Failed to load agents' });
+    }
+});
+
+router.get('/agents/live-map', isAdmin, async (req, res) => {
+  try {
+    const result = await pool.query(`
+      SELECT 
+        a.id, 
+        a.business_name, 
+        a.is_online, 
+        a.is_approved,
+        a.is_active,
+        ST_Y(a.location::geometry) AS lat,
+        ST_X(a.location::geometry) AS lng,
+        u.phone_number,
+        u.full_name AS owner_name,
+        (
+          SELECT COUNT(*) 
+          FROM orders o 
+          WHERE o.agent_id = a.id 
+            AND o.status IN ('assigned', 'accepted', 'out_for_delivery')
+        ) AS active_orders
+      FROM agents a
+      LEFT JOIN users u ON u.id = a.id
+      WHERE a.is_active = true
+    `);
+    res.json(result.rows);
+  } catch (err) {
+    console.error('Live map fetch error:', err);
+    res.status(500).json({ error: 'Failed to fetch agents' });
+  }
+});
+
+router.put('/agents/bulk-approve', isAdmin, async (req, res) => {
+    try {
+        const { agentIds } = req.body;
+        const result = await pool.query(
+            'UPDATE agents SET is_approved = true, approval_date = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ANY($1) RETURNING *',
+            [agentIds]
+        );
+        res.json(result.rows);
+    } catch (error) {
+        console.error('Bulk approve error:', error);
+        res.status(500).json({ error: 'Failed to bulk approve agents' });
     }
 });
 
@@ -789,6 +861,7 @@ router.get('/agents/:id/tickets', isAdmin, async (req, res) => {
 
 // ============================================
 // ✅ PRODUCTS
+// Specific paths (list, bulk) are declared BEFORE /products/:id.
 // ============================================
 router.get('/products/list', isAdmin, async (req, res) => {
     try {
@@ -811,6 +884,20 @@ router.get('/products/list', isAdmin, async (req, res) => {
             success: false,
             message: 'Failed to fetch products'
         });
+    }
+});
+
+router.delete('/products/bulk', isAdmin, async (req, res) => {
+    try {
+        const { productIds } = req.body;
+        const result = await pool.query(
+            'UPDATE products SET is_active = false, deleted_at = CURRENT_TIMESTAMP WHERE id = ANY($1) RETURNING id',
+            [productIds]
+        );
+        res.json({ deleted: result.rows.length });
+    } catch (error) {
+        console.error('Bulk delete error:', error);
+        res.status(500).json({ error: 'Failed to bulk delete products' });
     }
 });
 
@@ -991,6 +1078,8 @@ router.put('/inventory/:id', isAdmin, async (req, res) => {
 
 // ============================================
 // ORDERS MANAGEMENT
+// Specific paths (live-tracking, bulk-status, customer/:id) are declared
+// BEFORE /orders/:id so they are not captured as an id.
 // ============================================
 router.get('/orders', isAdmin, async (req, res) => {
     try {
@@ -1025,6 +1114,99 @@ router.get('/orders', isAdmin, async (req, res) => {
     } catch (error) {
         console.error('Orders error:', error);
         res.status(500).json({ error: 'Failed to fetch orders' });
+    }
+});
+
+router.get('/orders/live-tracking', isAdmin, async (req, res) => {
+  try {
+    const result = await pool.query(`
+      SELECT
+        o.id AS order_id,
+        o.order_number,
+        o.status,
+        o.agent_current_lat AS agent_lat,
+        o.agent_current_lng AS agent_lng,
+        o.customer_latitude AS customer_lat,
+        o.customer_longitude AS customer_lng,
+        a.business_name AS agent_name,
+        u.phone_number AS agent_phone
+      FROM orders o
+      JOIN agents a ON a.id = o.agent_id
+      LEFT JOIN users u ON u.id = a.id
+      WHERE o.status IN ('accepted', 'out_for_delivery')
+      ORDER BY o.updated_at DESC
+    `);
+    res.json(result.rows);
+  } catch (err) {
+    console.error('Live tracking error:', err);
+    res.status(500).json({ error: 'Failed to fetch live orders' });
+  }
+});
+
+router.put('/orders/bulk-status', isAdmin, async (req, res) => {
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+
+        const { orderIds, status } = req.body;
+        
+        const validStatuses = ['pending', 'assigned', 'accepted', 'picked_up', 'out_for_delivery', 'delivered', 'confirmed', 'cancelled'];
+        if (!validStatuses.includes(status)) {
+            await client.query('ROLLBACK');
+            return res.status(400).json({ error: 'Invalid status' });
+        }
+        
+        const result = await client.query(
+            'UPDATE orders SET status = $1, updated_at = CURRENT_TIMESTAMP WHERE id = ANY($2) RETURNING id, customer_id, agent_id, status, order_number, updated_at',
+            [status, orderIds]
+        );
+
+        // ── Marketer commissions for each newly-delivered order (customer + agent) ──
+        if (status === 'delivered') {
+            for (const order of result.rows) {
+                await processFirstOrderCommission(client, order.id, order.customer_id);
+                await processFirstAgentCommission(client, order.id, order.agent_id);
+            }
+        }
+
+        await client.query('COMMIT');
+        res.json(result.rows);
+    } catch (error) {
+        await client.query('ROLLBACK');
+        console.error('Bulk update error:', error);
+        res.status(500).json({ error: 'Failed to bulk update orders', detail: error.message });
+    } finally {
+        client.release();
+    }
+});
+
+router.get('/orders/customer/:customerId', isAdmin, async (req, res) => {
+    try {
+        const { customerId } = req.params;
+        
+        const result = await pool.query(`
+            SELECT 
+                o.*,
+                p.name as product_name,
+                p.brand_name as product_brand,
+                u.full_name as customer_name,
+                u.phone_number as customer_phone,
+                a.business_name as agent_name
+            FROM orders o
+            LEFT JOIN products p ON o.product_id = p.id
+            LEFT JOIN users u ON o.customer_id = u.id
+            LEFT JOIN agents a ON o.agent_id = a.id
+            WHERE o.customer_id = $1
+            ORDER BY o.created_at DESC
+        `, [customerId]);
+        
+        res.json(result.rows);
+    } catch (error) {
+        console.error('Error fetching customer orders:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Failed to fetch customer orders'
+        });
     }
 });
 
@@ -1107,9 +1289,8 @@ router.put('/orders/:id/status', isAdmin, async (req, res) => {
         // ── Marketer commissions on first delivered order (customer + agent) ──
         if (status === 'delivered' && updatedOrder) {
             await processFirstOrderCommission(client, updatedOrder.id, updatedOrder.customer_id);
-            await processFirstAgentCommission(client, updatedOrder.id, updatedOrder.agent_id);   // ← NEW
+            await processFirstAgentCommission(client, updatedOrder.id, updatedOrder.agent_id);
         }
-        // ───────────────────────────────────────────────────────────────────────
 
         await client.query('COMMIT');
         
@@ -1437,135 +1618,8 @@ router.post('/orders/create', isAdmin, async (req, res) => {
     }
 });
 
-router.get('/orders/customer/:customerId', isAdmin, async (req, res) => {
-    try {
-        const { customerId } = req.params;
-        
-        const result = await pool.query(`
-            SELECT 
-                o.*,
-                p.name as product_name,
-                p.brand_name as product_brand,
-                u.full_name as customer_name,
-                u.phone_number as customer_phone,
-                a.business_name as agent_name
-            FROM orders o
-            LEFT JOIN products p ON o.product_id = p.id
-            LEFT JOIN users u ON o.customer_id = u.id
-            LEFT JOIN agents a ON o.agent_id = a.id
-            WHERE o.customer_id = $1
-            ORDER BY o.created_at DESC
-        `, [customerId]);
-        
-        res.json(result.rows);
-    } catch (error) {
-        console.error('Error fetching customer orders:', error);
-        res.status(500).json({
-            success: false,
-            message: 'Failed to fetch customer orders'
-        });
-    }
-});
-
-router.put('/orders/bulk-status', isAdmin, async (req, res) => {
-    const client = await pool.connect();
-    try {
-        await client.query('BEGIN');
-
-        const { orderIds, status } = req.body;
-        
-        const validStatuses = ['pending', 'assigned', 'accepted', 'picked_up', 'out_for_delivery', 'delivered', 'confirmed', 'cancelled'];
-        if (!validStatuses.includes(status)) {
-            await client.query('ROLLBACK');
-            return res.status(400).json({ error: 'Invalid status' });
-        }
-        
-        const result = await client.query(
-            'UPDATE orders SET status = $1, updated_at = CURRENT_TIMESTAMP WHERE id = ANY($2) RETURNING id, customer_id, agent_id, status, order_number, updated_at',
-            [status, orderIds]
-        );
-
-        // ── Marketer commissions for each newly-delivered order (customer + agent) ──
-        if (status === 'delivered') {
-            for (const order of result.rows) {
-                await processFirstOrderCommission(client, order.id, order.customer_id);
-                await processFirstAgentCommission(client, order.id, order.agent_id);   // ← NEW
-            }
-        }
-        // ───────────────────────────────────────────────────────────────────────────
-
-        await client.query('COMMIT');
-        res.json(result.rows);
-    } catch (error) {
-        await client.query('ROLLBACK');
-        console.error('Bulk update error:', error);
-        res.status(500).json({ error: 'Failed to bulk update orders', detail: error.message });
-    } finally {
-        client.release();
-    }
-});
-
 // ============================================
 // LIVE AGENT TRACKING
-// ============================================
-router.get('/orders/live-tracking', isAdmin, async (req, res) => {
-  try {
-    const result = await pool.query(`
-      SELECT
-        o.id AS order_id,
-        o.order_number,
-        o.status,
-        o.agent_current_lat AS agent_lat,
-        o.agent_current_lng AS agent_lng,
-        o.customer_latitude AS customer_lat,
-        o.customer_longitude AS customer_lng,
-        a.business_name AS agent_name,
-        u.phone_number AS agent_phone
-      FROM orders o
-      JOIN agents a ON a.id = o.agent_id
-      LEFT JOIN users u ON u.id = a.id
-      WHERE o.status IN ('accepted', 'out_for_delivery')
-      ORDER BY o.updated_at DESC
-    `);
-    res.json(result.rows);
-  } catch (err) {
-    console.error('Live tracking error:', err);
-    res.status(500).json({ error: 'Failed to fetch live orders' });
-  }
-});
-
-router.get('/agents/live-map', isAdmin, async (req, res) => {
-  try {
-    const result = await pool.query(`
-      SELECT 
-        a.id, 
-        a.business_name, 
-        a.is_online, 
-        a.is_approved,
-        a.is_active,
-        ST_Y(a.location::geometry) AS lat,
-        ST_X(a.location::geometry) AS lng,
-        u.phone_number,
-        u.full_name AS owner_name,
-        (
-          SELECT COUNT(*) 
-          FROM orders o 
-          WHERE o.agent_id = a.id 
-            AND o.status IN ('assigned', 'accepted', 'out_for_delivery')
-        ) AS active_orders
-      FROM agents a
-      LEFT JOIN users u ON u.id = a.id
-      WHERE a.is_active = true
-    `);
-    res.json(result.rows);
-  } catch (err) {
-    console.error('Live map fetch error:', err);
-    res.status(500).json({ error: 'Failed to fetch agents' });
-  }
-});
-
-// ============================================
-// WITHDRAWALS MANAGEMENT
 // ============================================
 router.get('/withdrawals', isAdmin, async (req, res) => {
     try {
@@ -1584,6 +1638,9 @@ router.get('/withdrawals', isAdmin, async (req, res) => {
     }
 });
 
+// ============================================
+// WITHDRAWALS MANAGEMENT
+// ============================================
 router.get('/withdrawals/pending', isAdmin, async (req, res) => {
     try {
         const result = await pool.query(`
@@ -1766,6 +1823,9 @@ router.delete('/promotions/:id', isAdmin, async (req, res) => {
 
 // ============================================
 // SETTINGS
+// Note: GET /settings/:group is declared before GET /settings/:key, so
+// /settings/:key only matches if the path is not already a group name.
+// Renaming the key route (e.g. /settings/key/:key) would need a frontend change.
 // ============================================
 router.get('/settings', isAdmin, async (req, res) => {
     try {
@@ -2069,6 +2129,35 @@ router.get('/support-calls/pending', isAdmin, async (req, res) => {
   }
 });
 
+// GET all ringing + answered calls (for the call page)
+router.get('/support-calls/active', isAdmin, async (req, res) => {
+  try {
+    const result = await pool.query(
+      `SELECT 
+         sc.id,
+         sc.caller_id,
+         sc.caller_type,
+         sc.channel_name,
+         sc.status,
+         sc.created_at,
+         sc.answered_at,
+         u.full_name AS caller_name,
+         u.phone_number AS caller_phone
+       FROM support_calls sc
+       LEFT JOIN users u ON u.id = sc.caller_id
+       WHERE sc.status IN ('ringing', 'answered')
+       ORDER BY 
+         CASE WHEN sc.status = 'ringing' THEN 0 ELSE 1 END,
+         sc.created_at DESC
+       LIMIT 20`
+    );
+    res.json(result.rows);
+  } catch (err) {
+    console.error('Active support calls error:', err);
+    res.status(500).json({ error: 'Failed to fetch active calls' });
+  }
+});
+
 router.post('/support-calls/:callId/answer', isAdmin, async (req, res) => {
   try {
     const { callId } = req.params;
@@ -2116,12 +2205,15 @@ router.post('/support-calls/:callId/answer', isAdmin, async (req, res) => {
   }
 });
 
+// Ending a call: if it was still ringing, it is recorded as 'missed'
+// (nobody picked up); if it had been answered, it is recorded as 'ended'.
 router.post('/support-calls/:callId/end', isAdmin, async (req, res) => {
   try {
     const { callId } = req.params;
     await pool.query(
       `UPDATE support_calls
-       SET status = 'ended', ended_at = NOW()
+       SET status = CASE WHEN status = 'ringing' THEN 'missed' ELSE 'ended' END,
+           ended_at = NOW()
        WHERE id = $1 AND status IN ('ringing', 'answered')`,
       [callId]
     );
@@ -2129,6 +2221,25 @@ router.post('/support-calls/:callId/end', isAdmin, async (req, res) => {
   } catch (err) {
     console.error('End support call error:', err);
     res.status(500).json({ error: 'Failed to end support call' });
+  }
+});
+
+// Status the admin call center polls while ringing.
+router.get('/support-calls/:callId/status', isAdmin, async (req, res) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT id, status, push_status, answered_at, ended_at
+       FROM support_calls
+       WHERE id = $1`,
+      [req.params.callId]
+    );
+    if (rows.length === 0) {
+      return res.status(404).json({ error: 'Call not found' });
+    }
+    res.json(rows[0]);
+  } catch (err) {
+    console.error('Support call status error:', err);
+    res.status(500).json({ error: 'Failed to fetch call status' });
   }
 });
 
@@ -2490,35 +2601,6 @@ router.get('/exports/customers', isAdmin, async (req, res) => {
     }
 });
 
-// GET all ringing + answered calls (for the call page)
-router.get('/support-calls/active', isAdmin, async (req, res) => {
-  try {
-    const result = await pool.query(
-      `SELECT 
-         sc.id,
-         sc.caller_id,
-         sc.caller_type,
-         sc.channel_name,
-         sc.status,
-         sc.created_at,
-         sc.answered_at,
-         u.full_name AS caller_name,
-         u.phone_number AS caller_phone
-       FROM support_calls sc
-       LEFT JOIN users u ON u.id = sc.caller_id
-       WHERE sc.status IN ('ringing', 'answered')
-       ORDER BY 
-         CASE WHEN sc.status = 'ringing' THEN 0 ELSE 1 END,
-         sc.created_at DESC
-       LIMIT 20`
-    );
-    res.json(result.rows);
-  } catch (err) {
-    console.error('Active support calls error:', err);
-    res.status(500).json({ error: 'Failed to fetch active calls' });
-  }
-});
-
 router.get('/exports/products', isAdmin, async (req, res) => {
     try {
         const result = await pool.query(`
@@ -2556,63 +2638,12 @@ router.get('/exports/products', isAdmin, async (req, res) => {
 // ============================================
 // BULK ACTIONS
 // ============================================
-router.delete('/products/bulk', isAdmin, async (req, res) => {
-    try {
-        const { productIds } = req.body;
-        const result = await pool.query(
-            'UPDATE products SET is_active = false, deleted_at = CURRENT_TIMESTAMP WHERE id = ANY($1) RETURNING id',
-            [productIds]
-        );
-        res.json({ deleted: result.rows.length });
-    } catch (error) {
-        console.error('Bulk delete error:', error);
-        res.status(500).json({ error: 'Failed to bulk delete products' });
-    }
-});
 
-router.put('/agents/bulk-approve', isAdmin, async (req, res) => {
-    try {
-        const { agentIds } = req.body;
-        const result = await pool.query(
-            'UPDATE agents SET is_approved = true, approval_date = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ANY($1) RETURNING *',
-            [agentIds]
-        );
-        res.json(result.rows);
-    } catch (error) {
-        console.error('Bulk approve error:', error);
-        res.status(500).json({ error: 'Failed to bulk approve agents' });
-    }
-});
+
 
 // ============================================
 // WALLET / GRACE PERIOD — AGENT OVERSIGHT
 // ============================================
-router.get('/agents/flagged', async (req, res) => {
-    try {
-        const r = await pool.query(
-            `SELECT a.id, a.business_name, a.mpesa_number, a.id_number,
-                    a.wallet_balance, a.status, a.flagged, a.flag_reason,
-                    a.flagged_at, a.debt_at_flagging,
-                    a.breached_at, a.grace_period_ends_at,
-                    GREATEST(
-                      0,
-                      CEIL(EXTRACT(EPOCH FROM (a.grace_period_ends_at - NOW())) / 86400)
-                    ) AS days_remaining,
-                    u.full_name AS owner_name,
-                    u.phone_number AS owner_phone
-             FROM agents a
-             LEFT JOIN users u ON u.id = a.id
-             WHERE a.flagged = TRUE
-                OR a.status IN ('GRACE_PERIOD', 'FLAGGED_DEBTOR', 'BLACKLISTED')
-             ORDER BY a.flagged_at DESC NULLS LAST, a.breached_at DESC NULLS LAST`
-        );
-        res.json({ agents: r.rows });
-    } catch (err) {
-        console.error('listFlagged error:', err);
-        res.status(500).json({ error: 'Failed to load agents' });
-    }
-});
-
 router.post('/agent/:id/unblock', async (req, res) => {
     try {
         const { id } = req.params;

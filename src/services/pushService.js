@@ -4,7 +4,6 @@ const { pool } = require('../config/database');
 const EXPO_PUSH_URL = 'https://exp.host/--/api/v2/push/send';
 const EXPO_RECEIPT_URL = 'https://exp.host/--/api/v2/push/getReceipts';
 
-const CALL_CHANNEL_ID = 'incoming-call';
 const DEFAULT_CHANNEL_ID = 'default';
 
 // ------------------------------------------------------------------
@@ -87,7 +86,6 @@ function toStringMap(obj) {
 
 /**
  * True if the user is in a call that is still live.
- * Time windows stop a crashed call from blocking the user indefinitely:
  *   - unanswered support rings count for 2 minutes
  *   - answered or in-progress calls count for 2 hours
  */
@@ -171,8 +169,10 @@ async function sendPushToUser(userId, { title, body, data = {} }) {
 }
 
 // ------------------------------------------------------------------
-// Incoming calls (data only, so the app's background handler runs
-// and can call RNCallKeep.displayIncomingCall)
+// Incoming calls: DATA ONLY.
+// No title, body, sound, channelId, or categoryId. Any of these makes
+// Expo add an OS notification block, and Android then shows the push
+// itself and skips the app's background task that starts CallKeep.
 // ------------------------------------------------------------------
 
 /**
@@ -208,13 +208,10 @@ async function sendCallPush(
       return null;
     }
 
-    // No title, body, or sound. Android passes this to the app's
-    // background handler instead of showing a plain notification.
     const message = {
       to: token,
       priority: 'high',
       ttl: 60,
-      channelId: CALL_CHANNEL_ID,
       data: toStringMap({
         type: 'incoming_call',
         callType,
@@ -242,7 +239,6 @@ async function sendCallPush(
 
 /**
  * Check whether Expo delivered a push to the device.
- * Call this a little after sending. A receipt means the device accepted it.
  */
 async function checkPushReceipt(ticketId) {
   try {

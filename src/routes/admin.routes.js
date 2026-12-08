@@ -2891,49 +2891,62 @@ router.get('/exports/agents', isAdmin, async (req, res) => {
 
 
 
-
 // ============================================
 // INVENTORY MANAGEMENT
 // ============================================
 
-// List with all joins so frontend doesn't need separate lookups
+// List inventory — full joins so frontend has everything in one call
 router.get('/inventory', isAdmin, async (req, res) => {
   try {
     const result = await pool.query(`
       SELECT
-        ai.*,
-        p.name           AS product_name,
-        p.brand_name,
-        p.product_type,
-        p.base_price,
+        ai.id,
+        ai.agent_id,
+        ai.product_id,
+        ai.stock_quantity,
+        ai.is_available,
+        ai.min_stock_level,
+        ai.max_stock_level,
+        ai.reorder_quantity,
+        ai.price_modifier,
+        ai.created_at,
+        ai.updated_at,
+        COALESCE(p.name, 'Deleted product')       AS product_name,
+        COALESCE(p.brand_name, 'Unknown')          AS brand_name,
+        COALESCE(p.product_type, 'other')          AS product_type,
+        COALESCE(p.base_price, 0)                  AS base_price,
         p.weight_kg,
         p.image_url,
-        a.business_name  AS agent_business_name,
-        u.full_name      AS agent_full_name,
-        u.phone_number   AS agent_phone
+        p.deleted_at                               AS product_deleted_at,
+        COALESCE(p.is_active, false)               AS product_is_active,
+        COALESCE(a.business_name, u.full_name)     AS agent_business_name,
+        u.full_name                                AS agent_full_name,
+        u.phone_number                             AS agent_phone
       FROM agent_inventory ai
-      JOIN products p ON ai.product_id = p.id
-      LEFT JOIN agents a ON ai.agent_id = a.id
-      LEFT JOIN users  u ON a.id = u.id
-      ORDER BY p.brand_name, p.name
+      LEFT JOIN products p ON p.id = ai.product_id
+      LEFT JOIN agents   a ON a.id = ai.agent_id
+      LEFT JOIN users    u ON u.id = ai.agent_id
+      ORDER BY p.brand_name NULLS LAST, p.name NULLS LAST
     `);
     res.json(result.rows);
   } catch (error) {
     console.error('Inventory error:', error);
-    res.status(500).json({ error: 'Failed to fetch inventory' });
+    res.status(500).json({ error: 'Failed to fetch inventory', detail: error.message });
   }
 });
 
-// Create (upsert — if agent+product pair exists, update stock)
+// Create (upsert — same agent+product updates existing row)
 router.post('/inventory', isAdmin, async (req, res) => {
   try {
     const {
-      agent_id, product_id,
-      stock_quantity = 0,
-      min_stock_level = 5,
-      max_stock_level = 100,
-      reorder_quantity = 10,
-      price_modifier = 0,
+      agent_id,
+      product_id,
+      stock_quantity   = 0,
+      min_stock_level  = 5,
+      max_stock_level  = 100,
+      reorder_quantity = 20,
+      price_modifier   = 0,
+      is_available     = true,
     } = req.body;
 
     if (!agent_id || !product_id) {
@@ -2962,10 +2975,12 @@ router.post('/inventory', isAdmin, async (req, res) => {
              max_stock_level  = $3,
              reorder_quantity = $4,
              price_modifier   = $5,
+             is_available     = $6,
              updated_at       = NOW()
-         WHERE id = $6
+         WHERE id = $7
          RETURNING *`,
-        [stock_quantity, min_stock_level, max_stock_level, reorder_quantity, price_modifier, existing.rows[0].id]
+        [stock_quantity, min_stock_level, max_stock_level,
+         reorder_quantity, price_modifier, is_available, existing.rows[0].id]
       );
       return res.json(result.rows[0]);
     }
@@ -2973,22 +2988,31 @@ router.post('/inventory', isAdmin, async (req, res) => {
     const result = await pool.query(
       `INSERT INTO agent_inventory
          (agent_id, product_id, stock_quantity, min_stock_level,
-          max_stock_level, reorder_quantity, price_modifier)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)
+          max_stock_level, reorder_quantity, price_modifier, is_available)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
        RETURNING *`,
-      [agent_id, product_id, stock_quantity, min_stock_level, max_stock_level, reorder_quantity, price_modifier]
+      [agent_id, product_id, stock_quantity, min_stock_level,
+       max_stock_level, reorder_quantity, price_modifier, is_available]
     );
     res.status(201).json(result.rows[0]);
   } catch (error) {
     console.error('Create inventory error:', error);
-    res.status(500).json({ error: 'Failed to create inventory' });
+    res.status(500).json({ error: 'Failed to create inventory', detail: error.message });
   }
 });
 
-// Update (full)
+// Update by id
 router.put('/inventory/:id', isAdmin, async (req, res) => {
   try {
-    const { stock_quantity, min_stock_level, max_stock_level, reorder_quantity, price_modifier } = req.body;
+    const {
+      stock_quantity,
+      min_stock_level,
+      max_stock_level,
+      reorder_quantity,
+      price_modifier,
+      is_available,
+    } = req.body;
+
     const result = await pool.query(
       `UPDATE agent_inventory
        SET stock_quantity   = COALESCE($1, stock_quantity),
@@ -2996,20 +3020,24 @@ router.put('/inventory/:id', isAdmin, async (req, res) => {
            max_stock_level  = COALESCE($3, max_stock_level),
            reorder_quantity = COALESCE($4, reorder_quantity),
            price_modifier   = COALESCE($5, price_modifier),
+           is_available     = COALESCE($6, is_available),
            updated_at       = NOW()
-       WHERE id = $6
+       WHERE id = $7
        RETURNING *`,
-      [stock_quantity, min_stock_level, max_stock_level, reorder_quantity, price_modifier, req.params.id]
+      [stock_quantity, min_stock_level, max_stock_level,
+       reorder_quantity, price_modifier, is_available, req.params.id]
     );
-    if (result.rows.length === 0) return res.status(404).json({ error: 'Inventory item not found' });
+    if (result.rows.length === 0) {
+      return res.status(404).json({ error: 'Inventory item not found' });
+    }
     res.json(result.rows[0]);
   } catch (error) {
     console.error('Update inventory error:', error);
-    res.status(500).json({ error: 'Failed to update inventory' });
+    res.status(500).json({ error: 'Failed to update inventory', detail: error.message });
   }
 });
 
-// Delete
+// Delete by id
 router.delete('/inventory/:id', isAdmin, async (req, res) => {
   try {
     const { rowCount } = await pool.query(
@@ -3020,34 +3048,38 @@ router.delete('/inventory/:id', isAdmin, async (req, res) => {
     res.json({ success: true });
   } catch (error) {
     console.error('Delete inventory error:', error);
-    res.status(500).json({ error: 'Failed to delete inventory' });
+    res.status(500).json({ error: 'Failed to delete inventory', detail: error.message });
   }
 });
 
-// Bulk adjust stock by delta
+// Bulk adjust — add delta to stock of many rows at once
 router.post('/inventory/bulk-adjust', isAdmin, async (req, res) => {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
     const { ids = [], delta = 0 } = req.body;
-    if (!ids.length) {
+    if (!Array.isArray(ids) || ids.length === 0) {
       await client.query('ROLLBACK');
       return res.status(400).json({ error: 'No items selected' });
+    }
+    if (typeof delta !== 'number' || !isFinite(delta)) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'delta must be a number' });
     }
     const result = await client.query(
       `UPDATE agent_inventory
        SET stock_quantity = GREATEST(0, stock_quantity + $1),
-           updated_at = NOW()
+           updated_at     = NOW()
        WHERE id = ANY($2)
-       RETURNING id`,
+       RETURNING id, stock_quantity`,
       [delta, ids]
     );
     await client.query('COMMIT');
-    res.json({ updated: result.rows.length });
+    res.json({ updated: result.rows.length, items: result.rows });
   } catch (error) {
     await client.query('ROLLBACK');
     console.error('Bulk adjust error:', error);
-    res.status(500).json({ error: 'Failed to bulk adjust stock' });
+    res.status(500).json({ error: 'Failed to bulk adjust stock', detail: error.message });
   } finally {
     client.release();
   }
@@ -3057,7 +3089,9 @@ router.post('/inventory/bulk-adjust', isAdmin, async (req, res) => {
 router.post('/inventory/bulk-delete', isAdmin, async (req, res) => {
   try {
     const { ids = [] } = req.body;
-    if (!ids.length) return res.status(400).json({ error: 'No items selected' });
+    if (!Array.isArray(ids) || ids.length === 0) {
+      return res.status(400).json({ error: 'No items selected' });
+    }
     const result = await pool.query(
       `DELETE FROM agent_inventory WHERE id = ANY($1) RETURNING id`,
       [ids]
@@ -3065,7 +3099,7 @@ router.post('/inventory/bulk-delete', isAdmin, async (req, res) => {
     res.json({ deleted: result.rows.length });
   } catch (error) {
     console.error('Bulk delete error:', error);
-    res.status(500).json({ error: 'Failed to bulk delete' });
+    res.status(500).json({ error: 'Failed to bulk delete', detail: error.message });
   }
 });
 
@@ -3097,15 +3131,24 @@ router.get('/exports/inventory', isAdmin, async (req, res) => {
     const headers = Object.keys(rows[0]);
     const csv = [
       headers.join(','),
-      ...rows.map(r => headers.map(h => JSON.stringify(r[h] ?? '')).join(',')),
+      ...rows.map(r => headers.map(h => {
+        const v = r[h];
+        if (v == null) return '';
+        const s = String(v);
+        // Escape CSV cells with commas/quotes/newlines
+        if (s.includes(',') || s.includes('"') || s.includes('\n')) {
+          return `"${s.replace(/"/g, '""')}"`;
+        }
+        return s;
+      }).join(',')),
     ].join('\n');
 
-    res.setHeader('Content-Type', 'text/csv');
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename=inventory_${new Date().toISOString().slice(0,10)}.csv`);
     res.send(csv);
   } catch (err) {
     console.error('Export inventory error:', err);
-    res.status(500).json({ error: 'Failed to export inventory' });
+    res.status(500).json({ error: 'Failed to export inventory', detail: err.message });
   }
 });
 

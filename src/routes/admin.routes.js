@@ -2777,6 +2777,123 @@ router.get('/support-calls/history', isAdmin, async (req, res) => {
 
 
 // ============================================
+// AGENTS — supporting routes for the upgraded UI
+// ============================================
+
+// 1. Bulk approve / reject / ban / unban
+router.post('/agents/bulk-approve', isAdmin, async (req, res) => {
+  try {
+    const { agentIds = [] } = req.body;
+    if (!agentIds.length) return res.status(400).json({ error: 'No agents selected' });
+    const result = await pool.query(
+      `UPDATE agents SET is_approved = true, approval_date = NOW(), updated_at = NOW()
+       WHERE id = ANY($1) RETURNING id`,
+      [agentIds]
+    );
+    await pool.query(
+      `UPDATE users SET is_verified = true, updated_at = NOW() WHERE id = ANY($1)`,
+      [agentIds]
+    );
+    res.json({ updated: result.rows.length });
+  } catch (err) {
+    console.error('Bulk approve error:', err);
+    res.status(500).json({ error: 'Failed to bulk approve' });
+  }
+});
+
+router.post('/agents/bulk-ban', isAdmin, async (req, res) => {
+  try {
+    const { agentIds = [] } = req.body;
+    const result = await pool.query(
+      `UPDATE agents SET is_active = false, is_online = false, updated_at = NOW()
+       WHERE id = ANY($1) RETURNING id`,
+      [agentIds]
+    );
+    await pool.query(`UPDATE users SET is_active = false, updated_at = NOW() WHERE id = ANY($1)`, [agentIds]);
+    res.json({ updated: result.rows.length });
+  } catch (err) {
+    console.error('Bulk ban error:', err);
+    res.status(500).json({ error: 'Failed to bulk ban' });
+  }
+});
+
+router.post('/agents/bulk-unban', isAdmin, async (req, res) => {
+  try {
+    const { agentIds = [] } = req.body;
+    const result = await pool.query(
+      `UPDATE agents SET is_active = true, updated_at = NOW() WHERE id = ANY($1) RETURNING id`,
+      [agentIds]
+    );
+    await pool.query(`UPDATE users SET is_active = true, updated_at = NOW() WHERE id = ANY($1)`, [agentIds]);
+    res.json({ updated: result.rows.length });
+  } catch (err) {
+    console.error('Bulk unban error:', err);
+    res.status(500).json({ error: 'Failed to bulk unban' });
+  }
+});
+
+router.post('/agents/bulk-delete', isAdmin, async (req, res) => {
+  try {
+    const { agentIds = [] } = req.body;
+    await pool.query(
+      `UPDATE agents SET is_active = false, deleted_at = NOW(), updated_at = NOW() WHERE id = ANY($1)`,
+      [agentIds]
+    );
+    await pool.query(`UPDATE users SET is_active = false, updated_at = NOW() WHERE id = ANY($1)`, [agentIds]);
+    res.json({ updated: agentIds.length });
+  } catch (err) {
+    console.error('Bulk delete error:', err);
+    res.status(500).json({ error: 'Failed to bulk delete' });
+  }
+});
+
+// 2. CSV export
+router.get('/exports/agents', isAdmin, async (req, res) => {
+  try {
+    const result = await pool.query(`
+      SELECT
+        a.business_name,
+        u.full_name,
+        u.phone_number,
+        u.email,
+        a.is_approved,
+        a.is_active,
+        a.is_online,
+        COALESCE(a.commission_rate, 10) AS commission_rate,
+        COALESCE(COUNT(o.id), 0) AS deliveries,
+        COALESCE(SUM(o.total_amount), 0) AS revenue,
+        a.created_at AS joined_date
+      FROM agents a
+      JOIN users u ON a.id = u.id
+      LEFT JOIN orders o ON a.id = o.agent_id
+      GROUP BY a.id, a.business_name, u.full_name, u.phone_number, u.email,
+               a.is_approved, a.is_active, a.is_online, a.commission_rate, a.created_at
+      ORDER BY a.created_at DESC
+    `);
+
+    const rows = result.rows;
+    if (!rows.length) return res.status(404).json({ error: 'No agents to export' });
+
+    const headers = Object.keys(rows[0]);
+    const csv = [
+      headers.join(','),
+      ...rows.map(r => headers.map(h => JSON.stringify(r[h] ?? '')).join(',')),
+    ].join('\n');
+
+    res.setHeader('Content-Type', 'text/csv');
+    res.setHeader('Content-Disposition', `attachment; filename=agents_${new Date().toISOString().slice(0,10)}.csv`);
+    res.send(csv);
+  } catch (err) {
+    console.error('Export agents error:', err);
+    res.status(500).json({ error: 'Failed to export agents' });
+  }
+});
+
+
+
+
+
+// ============================================
 // TEMPORARY DEBUG — remove after diagnosing
 // ============================================
 router.get('/debug/:phone', async (req, res) => {

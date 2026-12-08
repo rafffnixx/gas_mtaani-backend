@@ -2688,6 +2688,94 @@ router.post('/agent/:id/blacklist', async (req, res) => {
     }
 });
 
+// 📁 backend/src/routes/admin.routes.js
+// Paste this in the "SUPPORT CALLS" section, e.g. right after
+// router.get('/support-calls/active', ...) and before the /:callId routes.
+
+// Full call log for the admin Call Center "Call history" tab.
+// Reads support_calls and resolves contact names defensively, so it works
+// whether the other party is stored as caller_id, callee_id, target_user_id
+// or receiver_id.
+router.get('/support-calls/history', isAdmin, async (req, res) => {
+  try {
+    const limit = Math.min(parseInt(req.query.limit, 10) || 300, 1000);
+
+    const { rows } = await pool.query(
+      `SELECT * FROM support_calls ORDER BY created_at DESC LIMIT $1`,
+      [limit]
+    );
+
+    const calleeOf = (r) => r.callee_id || r.target_user_id || r.receiver_id || null;
+
+    const ids = new Set();
+    rows.forEach((r) => {
+      if (r.caller_id) ids.add(r.caller_id);
+      const c = calleeOf(r);
+      if (c) ids.add(c);
+    });
+
+    const idList = [...ids];
+    const userMap = {};
+    const agentMap = {};
+
+    if (idList.length) {
+      const u = await pool.query(
+        `SELECT id, full_name, phone_number, user_type FROM users WHERE id = ANY($1)`,
+        [idList]
+      );
+      u.rows.forEach((x) => { userMap[x.id] = x; });
+
+      const a = await pool.query(
+        `SELECT id, business_name FROM agents WHERE id = ANY($1)`,
+        [idList]
+      );
+      a.rows.forEach((x) => { agentMap[x.id] = x; });
+    }
+
+    const history = rows.map((r) => {
+      // Calls started by the admin are outgoing; everything else came from the app
+      const outgoing =
+        r.caller_type === 'admin' || (r.admin_id && r.caller_id === r.admin_id);
+
+      const contactId = outgoing ? calleeOf(r) : r.caller_id;
+      const user = contactId ? userMap[contactId] : null;
+      const agent = contactId ? agentMap[contactId] : null;
+
+      let duration = 0;
+      if (r.answered_at && r.ended_at) {
+        duration = Math.max(
+          0,
+          Math.round((new Date(r.ended_at) - new Date(r.answered_at)) / 1000)
+        );
+      }
+
+      return {
+        id: r.id,
+        created_at: r.created_at,
+        answered_at: r.answered_at || null,
+        ended_at: r.ended_at || null,
+        status: r.status,
+        order_id: r.order_id || null,
+        direction: outgoing ? 'outgoing' : 'incoming',
+        contact_id: contactId,
+        contact_name: agent?.business_name || user?.full_name || 'Unknown',
+        contact_phone: user?.phone_number || '',
+        contact_type: agent ? 'agent' : (user?.user_type || ''),
+        duration_seconds: duration,
+      };
+    });
+
+    res.json(history);
+  } catch (err) {
+    console.error('Support call history error:', err);
+    res.status(500).json({ error: 'Failed to fetch call history' });
+  }
+});
+
+
+
+
+
 // ============================================
 // TEMPORARY DEBUG — remove after diagnosing
 // ============================================

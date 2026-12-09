@@ -3155,6 +3155,48 @@ router.get('/exports/inventory', isAdmin, async (req, res) => {
 
 
 
+
+
+router.get('/messages/threads', isAdmin, async (req, res) => {
+  // Returns a list of users with their last message
+  const result = await pool.query(`
+    SELECT 
+      t.id AS thread_id,
+      u.id AS user_id,
+      u.full_name AS name,
+      u.user_type AS role,
+      (SELECT body FROM chat_messages WHERE thread_id = t.id ORDER BY created_at DESC LIMIT 1) AS last_message,
+      t.last_message_at AS time,
+      (SELECT COUNT(*) FROM chat_messages WHERE thread_id = t.id AND sender_role != 'admin' AND read_at IS NULL) AS unread
+    FROM chat_threads t
+    JOIN users u ON t.customer_id = u.id OR t.agent_id = u.id
+    ORDER BY t.last_message_at DESC
+  `);
+  res.json(result.rows);
+});
+
+router.get('/messages/threads/:threadId', isAdmin, async (req, res) => {
+  const result = await pool.query(`
+    SELECT id, body AS text, sender_role AS sender, created_at AS time 
+    FROM chat_messages 
+    WHERE thread_id = $1 ORDER BY created_at ASC
+  `, [req.params.threadId]);
+  res.json(result.rows);
+});
+
+router.post('/messages/threads/:threadId/reply', isAdmin, async (req, res) => {
+  const { message } = req.body;
+  await pool.query(`
+    INSERT INTO chat_messages (thread_id, sender_id, sender_role, body)
+    VALUES ($1, $2, 'admin', $3)
+  `, [req.params.threadId, req.user.id, message]);
+  
+  await pool.query(`
+    UPDATE chat_threads SET last_message_at = NOW() WHERE id = $1
+  `, [req.params.threadId]);
+
+  res.json({ success: true });
+});
 // ============================================
 // TEMPORARY DEBUG — remove after diagnosing
 // ============================================
